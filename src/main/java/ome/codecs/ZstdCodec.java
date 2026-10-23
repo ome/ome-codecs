@@ -34,6 +34,7 @@ package ome.codecs;
 
 import loci.common.RandomAccessInputStream;
 import java.io.IOException;
+import java.util.Arrays;
 import io.airlift.compress.MalformedInputException;
 import io.airlift.compress.zstd.ZstdDecompressor;
 
@@ -66,7 +67,7 @@ public class ZstdCodec extends BaseCodec {
     }
     byte[] data = new byte[(int) byteCount];
     in.readFully(data);
-    return decompress(data);
+    return decompress(data, options);
   }
 
   /* @see BaseCodec#decompress(byte[]) */
@@ -77,12 +78,20 @@ public class ZstdCodec extends BaseCodec {
     return decompress(data, 0, data.length);
   }
 
-  /* @see BaseCodec#decompress(byte[], CodecOptions) */
+  /**
+   * Decompresses data. If the Zstandard frame header does not record the
+   * decompressed size (e.g. frames written by libtiff's streaming encoder),
+   * {@link CodecOptions#maxBytes options.maxBytes} is used as the maximum
+   * decompressed size instead.
+   *
+   * @see BaseCodec#decompress(byte[], CodecOptions)
+   */
   @Override
   public byte[] decompress(byte[] data, CodecOptions options)
     throws CodecException
   {
-    return decompress(data, 0, data.length);
+    int maxBytes = options == null ? 0 : options.maxBytes;
+    return decompress(data, 0, data.length, maxBytes);
   }
 
   /**
@@ -92,19 +101,56 @@ public class ZstdCodec extends BaseCodec {
    * @param inputOffset The position of the input data at which to begin decompression.
    * @param length The length of input data to be decompressed.
    * @return The decompressed data.
-   * @throws CodecException If data is not valid.
+   * @throws CodecException If data is not valid, or if the frame header does
+   *   not record the decompressed size.
    */
   public byte[] decompress(byte[] data, int inputOffset, int length)
     throws CodecException
   {
+    return decompress(data, inputOffset, length, 0);
+  }
+
+  /**
+   * Decompresses a block of data of specified length from an initial offset.
+   *
+   * @param data The data to be decompressed.
+   * @param inputOffset The position of the input data at which to begin decompression.
+   * @param length The length of input data to be decompressed.
+   * @param maxBytes The maximum decompressed size, used only when the frame
+   *   header does not record the decompressed size; 0 if unknown.
+   * @return The decompressed data.
+   * @throws CodecException If data is not valid, or if the decompressed size
+   *   is neither recorded in the frame header nor given by maxBytes.
+   */
+  public byte[] decompress(byte[] data, int inputOffset, int length, int maxBytes)
+    throws CodecException
+  {
     ZstdDecompressor decompressor = new ZstdDecompressor();
-    byte[] output = new byte[(int) ZstdDecompressor.getDecompressedSize(data, inputOffset, length)];
+    long decompressedSize;
     try {
-      decompressor.decompress(data, inputOffset, length, output, 0, output.length);
+      decompressedSize = ZstdDecompressor.getDecompressedSize(data, inputOffset, length);
+    }
+    catch(MalformedInputException e) {
+      throw new CodecException(e);
+    }
+    if (decompressedSize < 0) {
+      // the content size is optional in the frame header
+      if (maxBytes <= 0) {
+        throw new CodecException("Zstandard frame does not record the decompressed size and no maximum size was given.");
+      }
+      decompressedSize = maxBytes;
+    }
+    else if (decompressedSize > Integer.MAX_VALUE) {
+      throw new CodecException("Integer overflow detected when calculating decompressed size.");
+    }
+    byte[] output = new byte[(int) decompressedSize];
+    int written;
+    try {
+      written = decompressor.decompress(data, inputOffset, length, output, 0, output.length);
     } 
     catch(MalformedInputException e) {
       throw new CodecException(e);
     }
-    return output;
+    return written == output.length ? output : Arrays.copyOf(output, written);
   }
 }
